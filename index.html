@@ -2604,21 +2604,55 @@ function installPdfSafe(doc){ const t=doc.text.bind(doc); doc.text=function(txt,
 const COLLEZIONE = 'Collezione Dajlani';
 const PROPRIETARIO = 'Irma Dajlani';
 const LUOGO = 'Arezzo';
+/* Carica un'immagine per incorporarla in un PDF: prova <img crossOrigin>, poi fetch→blob; la riduce
+   (lato lungo max 1800 px, JPEG) per contenere il peso del file. Restituisce {data,w,h} oppure null. */
+async function _imgPerPdf(url, maxLato=1800){
+  const carica = src => new Promise((res,rej)=>{ const x=new Image(); x.crossOrigin='anonymous'; x.onload=()=>res(x); x.onerror=()=>rej(new Error('immagine non caricata')); x.src=src; });
+  let im=null, blobUrl=null;
+  try{ im = await carica(url); }
+  catch(e){ try{ const r=await fetch(url, {mode:'cors'}); if(!r.ok) throw new Error('HTTP '+r.status); blobUrl=URL.createObjectURL(await r.blob()); im=await carica(blobUrl); }catch(e2){ console.warn('Foto non incorporata nella scheda:', url, e2); im=null; } }
+  if(!im) return null;
+  try{
+    const k=Math.min(1, maxLato/Math.max(im.naturalWidth, im.naturalHeight));
+    const c=document.createElement('canvas'); c.width=Math.max(1,Math.round(im.naturalWidth*k)); c.height=Math.max(1,Math.round(im.naturalHeight*k));
+    c.getContext('2d').drawImage(im,0,0,c.width,c.height);
+    return { data:c.toDataURL('image/jpeg',0.88), w:c.width, h:c.height };
+  }catch(e){ console.warn('Foto non incorporabile (canvas):', e); return null; }
+  finally{ if(blobUrl) URL.revokeObjectURL(blobUrl); }
+}
+/* Rende le pagine di un PDF allegato (pdf.js) come immagini da incorporare: {pagine:[{data,w,h}], totale}. */
+async function _pdfPerPdf(url, maxPagine=12){
+  await loadScript(CDN.pdfjs);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = CDN.pdfjsWorker;
+  const r = await fetch(url, {mode:'cors'}); if(!r.ok) throw new Error('HTTP '+r.status);
+  const pdf = await pdfjsLib.getDocument({data: await r.arrayBuffer()}).promise;
+  const pagine = [];
+  for(let p=1; p<=Math.min(pdf.numPages, maxPagine); p++){
+    const page = await pdf.getPage(p);
+    let vp = page.getViewport({scale:1});
+    const scale = Math.min(3, 1600/Math.max(vp.width, vp.height));
+    vp = page.getViewport({scale});
+    const c = document.createElement('canvas'); c.width=Math.round(vp.width); c.height=Math.round(vp.height);
+    await page.render({canvasContext:c.getContext('2d'), viewport:vp}).promise;
+    pagine.push({ data:c.toDataURL('image/jpeg',0.85), w:c.width, h:c.height });
+  }
+  return { pagine, totale: pdf.numPages };
+}
 async function stampaScheda(catKey, id){
+  try{ await _stampaSchedaImpl(catKey, id); }
+  catch(e){ console.error('stampaScheda', e); toast('⚠️ Scheda PDF non generata: ' + ((e && e.message) || e)); }
+}
+async function _stampaSchedaImpl(catKey, id){
   const cat = catByKey(catKey); const o = objById(catKey, id); if(!o) return;
   const f = o.fields;
   const rows = [], blocks = [];
   if(f['Stato di conservazione']) rows.push(['Stato di conservazione', f['Stato di conservazione']]);
-  for(const fld of cat.campi){
+  for(const fld of campiStampa(cat)){
     if(fld.k==='Stato di conservazione') continue;
-    const v = f[fld.k]; if(v===undefined || v===null || v==='') continue;
+    const v = f[fld.k]; if(v===undefined || v===null || v==='' || (Array.isArray(v) && !v.length)) continue;
     if(fld.t==='area'){ blocks.push([fld.l, String(v)]); continue; }
-    let disp = v;
-    if(fld.t==='date') disp = fmtDate(v);
-    else if(fld.t==='cur') disp = fmtCur(v);
-    else if(fld.t==='num' && /cm$/.test(fld.k)) disp = v + ' cm';
-    else if(fld.t==='num' && /kg$/.test(fld.k)) disp = v + ' kg';
-    rows.push([fld.l, String(disp)]);
+    const etich = fld.t==='num' ? fld.l.replace(/\s*\((cm|kg|mm|g)\)$/,'') : fld.l;   // l'unità sta già nel valore
+    rows.push([etich, _valStampa(fld, v)]);
   }
   if((f['Collocazione']||[]).length) rows.push(['Collocazione', f['Collocazione'].map(collName).join(', ')]);
   // Se il campo biografico proprio dell'opera è vuoto, usa la biografia dell'autore collegato in archivio.
@@ -2637,18 +2671,23 @@ async function stampaScheda(catKey, id){
   }
   const code = codeStr(cat, f), titolo = f['Titolo']||'', autore = f[cat.sub]||'';
 
-  // incorpora la foto (host Airtable con CORS aperto → canvas non "tainted")
-  const att = (f[cat.foto]||[])[0];
-  toast('Preparo il PDF…');
-  let imgData=null, iw=0, ih=0;
-  if(att && att.url){
+  // tutte le foto del pezzo (la prima in grande, le altre in galleria) e i documenti allegati
+  const fotos = (f[cat.foto]||[]).filter(a=>a && a.url && (!a.type || /^image\//.test(a.type)));
+  const docs = (f['Documenti']||[]).filter(a=>a && a.url);
+  toast('Preparo il PDF…' + (fotos.length+docs.length>1 ? ` (${fotos.length} foto${docs.length?', '+docs.length+' documenti':''})` : ''));
+  const imgs = [];
+  for(const a of fotos){ const im = await _imgPerPdf(a.url); if(im) imgs.push(im); }
+  const docImgs = [];   // { nome, tipo, pagine:[{data,w,h}], totale }
+  for(const a of docs){
+    const nome = a.filename || 'documento', tipo = a.type || '';
+    const voce = { nome, tipo: (/pdf/i.test(tipo) || /\.pdf$/i.test(nome)) ? 'PDF' : /^image\//.test(tipo) ? 'immagine' : (tipo||'file'), pagine:[], totale:0 };
     try{
-      const im = await new Promise((res,rej)=>{ const x=new Image(); x.crossOrigin='anonymous'; x.onload=()=>res(x); x.onerror=()=>rej(new Error('img')); x.src=att.url; });
-      const c=document.createElement('canvas'); c.width=im.naturalWidth; c.height=im.naturalHeight;
-      c.getContext('2d').drawImage(im,0,0);
-      imgData=c.toDataURL('image/jpeg',0.92); iw=im.naturalWidth; ih=im.naturalHeight;
-    }catch(e){ imgData=null; }
+      if(voce.tipo==='PDF'){ const r = await _pdfPerPdf(a.url); voce.pagine = r.pagine; voce.totale = r.totale; }
+      else if(voce.tipo==='immagine'){ const im = await _imgPerPdf(a.url, 1600); if(im){ voce.pagine=[im]; voce.totale=1; } }
+    }catch(e){ console.warn('Documento non incorporato nella scheda:', nome, e); }
+    docImgs.push(voce);
   }
+  const imgData = imgs[0] ? imgs[0].data : null, iw = imgs[0] ? imgs[0].w : 0, ih = imgs[0] ? imgs[0].h : 0;
   try{ await loadScript(CDN.jspdf); }catch(e){ toast('Impossibile caricare il generatore PDF'); return; }
   const JS = (window.jspdf||{}).jsPDF; if(!JS){ toast('Generatore PDF non disponibile'); return; }
 
@@ -2722,6 +2761,12 @@ async function stampaScheda(catKey, id){
         drawInline(mdInlineRuns(m[1]), M+5, CW-5, 10.5, muted);
         return;
       }
+      if(/^\s*\|.*\|\s*$/.test(line)){   // tabella: riga separatrice ignorata, le altre come «prima cella: resto»
+        if(/^\s*\|[\s:\-|]+\|\s*$/.test(line)) return;
+        const celle = line.trim().slice(1,-1).split('|').map(c=>c.trim()).filter((c,i,a)=>c||i<a.length);
+        drawInline([{t: celle[0] + (celle.length>1 ? ': ' : ''), b:true, i:false}, ...mdInlineRuns(celle.slice(1).join(' · '))], M+2, CW-2, 10.5, ink);
+        return;
+      }
       if((m = line.match(/^\s*[-*+]\s+(.*)$/))){
         doc.setFont('times','normal'); doc.setFontSize(10.5); doc.setTextColor(ink[0],ink[1],ink[2]);
         ensure(5); doc.text('•', M+2, y);
@@ -2746,18 +2791,42 @@ async function stampaScheda(catKey, id){
   // immagine (a sinistra) + tabella campi (a destra)
   let dw=0, dh=0;
   if(imgData){ dw=72; dh=dw*ih/iw; if(dh>104){ dh=104; dw=dh*iw/ih; } doc.addImage(imgData,'JPEG', M, y, dw, dh); }
-  const tx = imgData ? M+dw+9 : M, tw = imgData ? CW-dw-9 : CW, vx = tx + tw*0.42, vw = tw*0.56;
-  let ty = y;
+  let tx = imgData ? M+dw+9 : M, tw = imgData ? CW-dw-9 : CW, vx = tx + tw*0.42, vw = tw*0.56;
+  let ty = y, fondoFoto = y+dh;
   doc.setFont('times','normal'); doc.setFontSize(10);
   rows.forEach(([k,v])=>{
-    const vl = doc.splitTextToSize(String(v), vw);
-    const rh = Math.max(6, vl.length*4.6 + 1.6);
-    doc.setTextColor(muted[0],muted[1],muted[2]); doc.text(k, tx, ty+4.4);
+    const kl = doc.splitTextToSize(String(k), tw*0.40), vl = doc.splitTextToSize(String(v), vw);
+    const rh = Math.max(6, Math.max(kl.length, vl.length)*4.6 + 1.6);
+    if(ty+rh > BOT){ doc.addPage(); header(); ty=TOP; tx=M; tw=CW; vx=tx+tw*0.42; vw=tw*0.56; fondoFoto=0; }   // continua a tutta larghezza
+    doc.setTextColor(muted[0],muted[1],muted[2]); doc.text(kl, tx, ty+4.4);
     doc.setTextColor(ink[0],ink[1],ink[2]); doc.text(vl, vx, ty+4.4);
     doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.2); doc.line(tx, ty+rh, tx+tw, ty+rh);
     ty += rh;
   });
-  y = Math.max(y+dh, ty) + 9;
+  y = Math.max(fondoFoto, ty) + 9;
+
+  // galleria delle altre fotografie (tre per riga)
+  if(imgs.length>1){
+    const gap=4, cw=(CW-2*gap)/3, ch=cw;
+    ensure(11);
+    doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(muted[0],muted[1],muted[2]); doc.setCharSpace(0.4);
+    doc.text('ALTRE FOTOGRAFIE', M, y+3); doc.setCharSpace(0);
+    doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.2); doc.line(M, y+4.6, W-M, y+4.6);
+    y += 8;
+    const altre = imgs.slice(1).map(im=>{ let w=cw, h=w*im.h/im.w; if(h>ch){ h=ch; w=h*im.w/im.h; } return {...im, dw:w, dh:h}; });
+    for(let i=0; i<altre.length; i+=3){
+      const riga = altre.slice(i,i+3), rh = Math.max(...riga.map(im=>im.dh));
+      ensure(rh+7);
+      riga.forEach((im,j)=>{
+        const x=M+j*(cw+gap);
+        doc.addImage(im.data,'JPEG', x+(cw-im.dw)/2, y+(rh-im.dh)/2, im.dw, im.dh);
+        doc.setFont('times','italic'); doc.setFontSize(8); doc.setTextColor(muted[0],muted[1],muted[2]);
+        doc.text('Foto '+(i+j+2), x+cw/2, y+rh+3.5, {align:'center'});
+      });
+      y += rh+7;
+    }
+    y += 4;
+  }
 
   // sezioni a testo lungo (biografia, soggetto, provenienza, note…) con a-capo di pagina
   blocks.forEach(([k,v])=>{
@@ -2770,7 +2839,23 @@ async function stampaScheda(catKey, id){
     y += 5;
   });
 
-  // timbro rotondo di proprietà sull'ultima pagina, in basso a destra
+  // documenti allegati (perizie, certificati, fatture): elenco, poi una pagina per ogni facciata riprodotta
+  if(docImgs.length){
+    ensure(11 + docImgs.length*5);
+    doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(muted[0],muted[1],muted[2]); doc.setCharSpace(0.4);
+    doc.text('DOCUMENTI ALLEGATI', M, y+3); doc.setCharSpace(0);
+    doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.2); doc.line(M, y+4.6, W-M, y+4.6);
+    y += 8;
+    docImgs.forEach((d,i)=>{
+      const stato = d.pagine.length ? (d.totale>d.pagine.length ? `riprodotto in allegato (prime ${d.pagine.length} pagine di ${d.totale})` : 'riprodotto in allegato')
+                                    : 'conservato nel fascicolo digitale, non riproducibile qui';
+      doc.setFont('times','normal'); doc.setFontSize(10); doc.setTextColor(ink[0],ink[1],ink[2]);
+      const righe = doc.splitTextToSize(`${i+1}. ${d.nome} — ${d.tipo}, ${stato}`, CW-2);
+      ensure(righe.length*4.6+1); doc.text(righe, M+2, y+3.5); y += righe.length*4.6+1;
+    });
+  }
+
+  // timbro rotondo di proprietà sull'ultima pagina della scheda, in basso a destra
   if(y+40 > BOT){ doc.addPage(); header(); y=TOP; }
   const cx=W-M-16, cy=250, r=15;
   doc.setDrawColor(blue[0],blue[1],blue[2]);
@@ -2784,6 +2869,16 @@ async function stampaScheda(catKey, id){
   doc.text('DAJLANI', cx, cy+4.6, {align:'center'});
   doc.setFont('times','normal'); doc.setFontSize(7.5); doc.setCharSpace(1.2);
   doc.text('AREZZO', cx, cy+10.2, {align:'center'}); doc.setCharSpace(0);
+
+  // allegati: una pagina per ogni facciata di documento riprodotta
+  docImgs.forEach((d,i)=> d.pagine.forEach((pg,p)=>{
+    doc.addPage(); header(); y=TOP;
+    doc.setFont('times','italic'); doc.setFontSize(9); doc.setTextColor(muted[0],muted[1],muted[2]);
+    doc.text(doc.splitTextToSize(`Allegato ${i+1}: ${d.nome}` + (d.totale>1 ? ` — pagina ${p+1} di ${d.totale}` : ''), CW)[0], M, y);
+    const maxH = BOT-(y+4), maxW = CW;
+    let w=maxW, h=w*pg.h/pg.w; if(h>maxH){ h=maxH; w=h*pg.w/pg.h; }
+    doc.addImage(pg.data,'JPEG', M+(maxW-w)/2, y+4, w, h);
+  }));
 
   // piede: intestazione + numerazione + dicitura di proprietà, ripetuto su tutte le pagine
   const total = doc.getNumberOfPages();
