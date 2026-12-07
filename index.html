@@ -1104,23 +1104,28 @@ async function collegaTutteOpere(){
    ci sono risultati — tipico degli autori poco noti — si può incollare l'URL di un'immagine
    o aprire la ricerca immagini del browser. Fonte diretta con CORS; nessuna chiave API. */
 let _ritrattiCands = [];
+/* normalizza un nome per il confronto: minuscole, senza accenti né punteggiatura */
+function _normNome(s){ return String(s||'').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim(); }
 async function _wikiRitratti(nome){
-  const out=[];
+  const target=_normNome(nome);
   for(const lang of ['it','en']){
+    const got=[];
     try{
       const u=`https://${lang}.wikipedia.org/w/api.php?action=query&generator=search`
-        +`&gsrsearch=${encodeURIComponent(nome)}&gsrlimit=6&prop=pageimages|pageterms`
-        +`&piprop=thumbnail|original&pithumbsize=360&wbptterms=description&format=json&origin=*`;
+        +`&gsrsearch=${encodeURIComponent('"'+nome+'"')}&gsrlimit=8&prop=pageimages|pageterms`
+        +`&piprop=thumbnail&pithumbsize=800&wbptterms=description&format=json&origin=*`;
       const r=await fetch(u); if(!r.ok) continue;
       const j=await r.json(); const pages=((j.query||{}).pages)||{};
       for(const k in pages){ const p=pages[k]; const thumb=(p.thumbnail||{}).source; if(!thumb) continue;
-        out.push({ title:p.title, lang, thumb, url:(p.original||{}).source||thumb,
+        // SOLO il nome preciso: il titolo (tolto il qualificatore tra parentesi) deve coincidere col nome
+        const base=String(p.title||'').replace(/\s*\([^)]*\)\s*/g,' ');
+        if(_normNome(base)!==target) continue;
+        got.push({ title:p.title, lang, thumb, url:thumb,
           desc:(((p.terms||{}).description)||[])[0]||'', idx:(p.index!=null?p.index:99) }); }
     }catch(e){}
-    if(out.length) break;   // se l'italiano dà risultati con foto, basta
+    if(got.length){ got.sort((a,b)=>a.idx-b.idx); return got; }   // se l'italiano dà la pagina esatta, basta
   }
-  out.sort((a,b)=>a.idx-b.idx);
-  return out;
+  return [];
 }
 async function cercaRitrattoAutore(id){
   const a=autoreById(id); if(!a) return;
@@ -1160,14 +1165,31 @@ function _modalRitratti(id, nome, q, cands){
     <div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button></div>`, true);
 }
 async function _usaRitratto(id,i){ const c=_ritrattiCands[i]; if(c) await _attaccaRitratto(id, c.url); }
+/* Scarica l'immagine come File: prima diretta (Wikimedia espone CORS *), poi via proxy weserv
+   come ripiego per host senza CORS. Restituisce null se l'URL non è un'immagine. */
+async function _scaricaImmagineFile(url, nomeFile){
+  const tentativi=[ url, 'https://images.weserv.nl/?url='+encodeURIComponent(url.replace(/^https?:\/\//,''))+'&w=1000&output=jpg' ];
+  for(const u of tentativi){
+    try{
+      const r=await fetch(u); if(!r.ok) continue;
+      const blob=await r.blob(); if(!/^image\//.test(blob.type||'')) continue;
+      return new File([blob], nomeFile||'ritratto.jpg', { type: blob.type||'image/jpeg' });
+    }catch(e){}
+  }
+  return null;
+}
 async function _attaccaRitratto(id, url){
   if(!url){ toast('Incolla prima un URL immagine'); return; }
+  if(!/^https?:\/\//i.test(url)){ toast('URL non valido: deve iniziare con http'); return; }
   const a=autoreById(id); const aveva=(((a&&a.fields['Foto'])||[]).length>0);
   if(aveva && !confirm('Questo autore ha già un ritratto: sostituirlo con quello scelto?')) return;
-  toast('Scarico e salvo il ritratto…');
+  toast('Scarico il ritratto…');
   try{
+    const file=await _scaricaImmagineFile(url, 'ritratto.jpg');
+    if(!file) throw new Error('l’indirizzo non punta a un’immagine (dev’essere un file .jpg/.png, non una pagina web)');
     if(aveva){ const j0=await updateRec(TBL.autori, id, {'Foto':[]}); const k0=autori.findIndex(x=>x.id===id); if(k0>=0) autori[k0]=j0; }
-    await uploadCoverDaUrl(id, 'Foto', url);
+    toast('Salvo il ritratto…');
+    await uploadFile(id, 'Foto', file);
     const j=await api(encodeURIComponent(TBL.autori)+'/'+id);
     const k=autori.findIndex(x=>x.id===id); if(k>=0) autori[k]=j;
     closeModal(); renderAutori(); openAutoreDetail(id); toast('🖼️ Ritratto salvato');
