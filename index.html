@@ -1059,6 +1059,7 @@ function openAutoreDetail(id){
     ${daCollegare?`<p class="note" style="margin-top:10px">${daCollegare} opera/e trovate <b>per nome</b> ma non ancora collegate stabilmente. <button class="btn small" onclick="collegaOpereAutore('${id}')">🔗 Collega ora</button></p>`:''}
     <div class="modal-actions">
       <button class="btn danger small left" onclick="deleteAutore('${id}')">Elimina</button>
+      <button class="btn secondary" onclick="cercaRitrattoAutore('${id}')" title="Cerca un ritratto nel web (Wikipedia) e salvalo come foto">🔎 Cerca ritratto</button>
       ${opere.length?`<button class="btn secondary" onclick="stampaCatalogoAutore('${id}')" title="Elenco compatto, 5 opere per pagina">🖨 Opere · compatto</button>`:''}
       ${opere.length?`<button class="btn secondary" onclick="stampaEleganteAutore('${id}')" title="Una pagina per opera, foto grandi, stile catalogo d'arte">✨ Opere · elegante</button>`:''}
       <button class="btn secondary" onclick="openAutoreForm('${id}')">✏️ Modifica</button>
@@ -1095,6 +1096,82 @@ async function collegaTutteOpere(){
     try{ const j = await updateRec(cat.tbl, rec.id, {[AUTORE_LINK]: cur.concat([aid])}); patchRec(cat.key, rec.id, j); ok++; }catch(e){}
   }
   renderAutori(); toast(`🔗 Collegate ${ok}/${daFare.length} opere`);
+}
+/* ===== Ritratto dell'autore cercato nel web =====
+   Cerca su Wikipedia (prima it, poi en) le pagine che corrispondono al nome e ne propone
+   l'immagine principale (di norma il ritratto o l'autoritratto). L'utente sceglie l'immagine
+   giusta; quella scelta viene scaricata via proxy (weserv) e allegata al campo Foto. Se non
+   ci sono risultati — tipico degli autori poco noti — si può incollare l'URL di un'immagine
+   o aprire la ricerca immagini del browser. Fonte diretta con CORS; nessuna chiave API. */
+let _ritrattiCands = [];
+async function _wikiRitratti(nome){
+  const out=[];
+  for(const lang of ['it','en']){
+    try{
+      const u=`https://${lang}.wikipedia.org/w/api.php?action=query&generator=search`
+        +`&gsrsearch=${encodeURIComponent(nome)}&gsrlimit=6&prop=pageimages|pageterms`
+        +`&piprop=thumbnail|original&pithumbsize=360&wbptterms=description&format=json&origin=*`;
+      const r=await fetch(u); if(!r.ok) continue;
+      const j=await r.json(); const pages=((j.query||{}).pages)||{};
+      for(const k in pages){ const p=pages[k]; const thumb=(p.thumbnail||{}).source; if(!thumb) continue;
+        out.push({ title:p.title, lang, thumb, url:(p.original||{}).source||thumb,
+          desc:(((p.terms||{}).description)||[])[0]||'', idx:(p.index!=null?p.index:99) }); }
+    }catch(e){}
+    if(out.length) break;   // se l'italiano dà risultati con foto, basta
+  }
+  out.sort((a,b)=>a.idx-b.idx);
+  return out;
+}
+async function cercaRitrattoAutore(id){
+  const a=autoreById(id); if(!a) return;
+  const nome=String(a.fields['Nome']||'').trim();
+  if(!nome){ toast('Manca il nome dell’autore'); return; }
+  toast('Cerco un ritratto per «'+nome+'»…');
+  const q=nome.replace(/\s*\([^)]*\)\s*/g,' ').replace(/\s{2,}/g,' ').trim()||nome;  // togli i qualificatori tra parentesi
+  let cands=[]; try{ cands=await _wikiRitratti(q); }catch(e){}
+  _ritrattiCands=cands;
+  _modalRitratti(id, nome, q, cands);
+}
+function _bloccoRitrattoManuale(id, q){
+  const g='https://www.google.com/search?tbm=isch&q='+encodeURIComponent(q+' ritratto');
+  return `<div class="field" style="margin-top:14px"><label>…oppure incolla l'URL di un'immagine trovata nel web</label>
+    <div style="display:flex; gap:8px; flex-wrap:wrap">
+      <input id="ritratto-url" placeholder="https://…/immagine.jpg" style="flex:1; min-width:220px">
+      <button class="btn secondary" onclick="_attaccaRitratto('${id}', (document.getElementById('ritratto-url').value||'').trim())">Usa questa</button>
+    </div>
+    <p class="note" style="margin-top:6px"><a href="${esc(g)}" target="_blank" rel="noopener">🔎 Cerca immagini su Google</a> — apri, fai tasto destro su un'immagine → «Copia indirizzo immagine» e incollalo qui sopra.</p>
+  </div>`;
+}
+function _modalRitratti(id, nome, q, cands){
+  const head=`<h2 style="margin-bottom:4px">🔎 Ritratto di ${esc(nome)}</h2>`;
+  if(!cands.length){
+    modal(`${head}<p class="note">Nessun ritratto trovato su Wikipedia per «${esc(nome)}». Gli autori poco noti spesso non ci sono: usa la ricerca immagini qui sotto.</p>
+      ${_bloccoRitrattoManuale(id,q)}
+      <div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Chiudi</button></div>`, true);
+    return;
+  }
+  const cards=cands.map((c,i)=>`<div class="book" style="cursor:pointer" onclick="_usaRitratto('${id}',${i})" title="Usa questo ritratto">
+    <div class="cover" style="aspect-ratio:1">${`<img src="${esc(c.thumb)}" loading="lazy" onerror="this.closest('.book').style.display='none'">`}</div>
+    <div class="binfo"><div class="btitle" style="font-size:13px">${esc(c.title)}</div>
+    <div class="note" style="font-size:11px; line-height:1.3">${esc(c.desc||'')}${c.desc?' · ':''}${esc(c.lang.toUpperCase())}</div></div></div>`).join('');
+  modal(`${head}<p class="note" style="margin-bottom:10px">Scegli l'immagine corretta: verrà salvata come ritratto dell'autore. Fonte: Wikipedia.</p>
+    <div class="grid">${cards}</div>
+    ${_bloccoRitrattoManuale(id,q)}
+    <div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button></div>`, true);
+}
+async function _usaRitratto(id,i){ const c=_ritrattiCands[i]; if(c) await _attaccaRitratto(id, c.url); }
+async function _attaccaRitratto(id, url){
+  if(!url){ toast('Incolla prima un URL immagine'); return; }
+  const a=autoreById(id); const aveva=(((a&&a.fields['Foto'])||[]).length>0);
+  if(aveva && !confirm('Questo autore ha già un ritratto: sostituirlo con quello scelto?')) return;
+  toast('Scarico e salvo il ritratto…');
+  try{
+    if(aveva){ const j0=await updateRec(TBL.autori, id, {'Foto':[]}); const k0=autori.findIndex(x=>x.id===id); if(k0>=0) autori[k0]=j0; }
+    await uploadCoverDaUrl(id, 'Foto', url);
+    const j=await api(encodeURIComponent(TBL.autori)+'/'+id);
+    const k=autori.findIndex(x=>x.id===id); if(k>=0) autori[k]=j;
+    closeModal(); renderAutori(); openAutoreDetail(id); toast('🖼️ Ritratto salvato');
+  }catch(e){ toast('Ritratto non salvato: '+e.message); }
 }
 function openAutoreForm(id){
   const a = id ? autoreById(id) : null; const f = a? a.fields : {};
