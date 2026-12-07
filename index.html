@@ -324,6 +324,7 @@
       <div style="display:flex; gap:8px; flex-wrap:wrap">
         <button class="btn secondary" id="au-merge-btn" onclick="toggleMergeAutori()" title="Unisci autori duplicati in uno solo">⛃ Unisci duplicati</button>
         <button class="btn secondary" onclick="collegaTutteOpere()" title="Collega le opere agli autori censiti per corrispondenza di nome">🔗 Collega opere per nome</button>
+        <button class="btn secondary" onclick="stampaAutoriCompatto()" title="Stampa compatta dell'archivio autori (PDF)">🖨 Stampa autori</button>
         <button class="btn" onclick="openAutoreForm(null)">➕ Nuovo autore</button>
       </div>
     </div>
@@ -1058,7 +1059,8 @@ function openAutoreDetail(id){
     ${daCollegare?`<p class="note" style="margin-top:10px">${daCollegare} opera/e trovate <b>per nome</b> ma non ancora collegate stabilmente. <button class="btn small" onclick="collegaOpereAutore('${id}')">🔗 Collega ora</button></p>`:''}
     <div class="modal-actions">
       <button class="btn danger small left" onclick="deleteAutore('${id}')">Elimina</button>
-      ${opere.length?`<button class="btn secondary" onclick="stampaCatalogoAutore('${id}')">🖨 Stampa opere (PDF)</button>`:''}
+      ${opere.length?`<button class="btn secondary" onclick="stampaCatalogoAutore('${id}')" title="Elenco compatto, 5 opere per pagina">🖨 Opere · compatto</button>`:''}
+      ${opere.length?`<button class="btn secondary" onclick="stampaEleganteAutore('${id}')" title="Una pagina per opera, foto grandi, stile catalogo d'arte">✨ Opere · elegante</button>`:''}
       <button class="btn secondary" onclick="openAutoreForm('${id}')">✏️ Modifica</button>
       <button class="btn" onclick="closeModal()">Chiudi</button>
     </div>`, true);
@@ -3200,6 +3202,106 @@ async function stampaCatalogoAutore(id, includiStima=true){
 }
 
 
+/* ---- Versione ELEGANTE per un SINGOLO AUTORE: copertina d'autore, pagina biografica e
+   una pagina per opera con foto grande (stile catalogo d'arte). Riusa stampaCatalogoElegante
+   in "modo autore", passando le sezioni già raggruppate e la biografia come presentazione. */
+async function stampaEleganteAutore(id){
+  const a=autoreById(id); if(!a){ toast('Autore non trovato'); return; }
+  const opere=opereDiAutore(id);
+  if(!opere.length){ toast('Nessuna opera collegata a questo autore'); return; }
+  const byCat=new Map();
+  for(const {cat,rec} of opere){ if(!byCat.has(cat.key)) byCat.set(cat.key,{cat,items:[]}); byCat.get(cat.key).items.push(rec); }
+  const sezioni=[...byCat.values()];
+  sezioni.forEach(z=> z.items.sort((x,y)=>(x.fields['Codice']||0)-(y.fields['Codice']||0)));
+  const af=a.fields;
+  const pFoto=(af['Foto']||[])[0];
+  const pUrl=pFoto?((pFoto.thumbnails&&pFoto.thumbnails.large&&pFoto.thumbnails.large.url)||pFoto.url):'';
+  let bio=String(af['Biografia']||'').trim();
+  if(String(af['Note']||'').trim()) bio += (bio?'\n\n':'')+'Note: '+String(af['Note']).trim();
+  return stampaCatalogoElegante(null, 0, 0, true, bio, { sezioni, titolo:String(af['Nome']||'Autore'), autore:a, ritratto: pUrl?{url:pUrl}:null });
+}
+
+/* ---- Stampa COMPATTA dell'archivio autori: elenco con ritratto, nome, date · nazionalità,
+   numero di opere e un estratto della biografia (max 5 righe). Un PDF "chi è chi" della collezione. */
+async function stampaAutoriCompatto(){
+  const list = autori.slice().sort((a,b)=> String(a.fields['Nome']||'').localeCompare(String(b.fields['Nome']||''),'it'));
+  if(!list.length){ toast('Nessun autore da stampare'); return; }
+  toast('Preparo l’archivio autori… (' + list.length + ')');
+  const imgs={};
+  for(const a of list){
+    const at=(a.fields['Foto']||[])[0];
+    const url=at?((at.thumbnails&&at.thumbnails.large&&at.thumbnails.large.url)||at.url):'';
+    if(!url) continue;
+    try{
+      const im=await new Promise((res,rej)=>{ const x=new Image(); x.crossOrigin='anonymous'; x.onload=()=>res(x); x.onerror=()=>rej(new Error('img')); x.src=url; });
+      const c=document.createElement('canvas'); c.width=im.naturalWidth; c.height=im.naturalHeight; c.getContext('2d').drawImage(im,0,0);
+      imgs[a.id]={ data:c.toDataURL('image/jpeg',0.82), w:im.naturalWidth, h:im.naturalHeight };
+    }catch(e){}
+  }
+  try{ await loadScript(CDN.jspdf); }catch(e){ toast('Impossibile caricare il generatore PDF'); return; }
+  const JS=(window.jspdf||{}).jsPDF; if(!JS){ toast('Generatore PDF non disponibile'); return; }
+  const doc=new JS({unit:'mm',format:'a4'}); installPdfSafe(doc);
+  const W=210, M=14, CW=W-2*M;
+  const brown=[111,74,39], muted=[138,127,112], ink=[36,31,24], line=[228,219,203];
+  const oggi=new Date().toLocaleDateString('it-IT',{day:'2-digit',month:'long',year:'numeric'});
+  const TOP=26, BOT=282;
+  const header=()=>{
+    doc.setFont('times','bold'); doc.setFontSize(12); doc.setTextColor(brown[0],brown[1],brown[2]); doc.setCharSpace(0.6);
+    doc.text('CATALOGO DAJLANI AREZZO', M, 14); doc.setCharSpace(0);
+    doc.setFont('times','italic'); doc.setFontSize(10); doc.setTextColor(muted[0],muted[1],muted[2]);
+    doc.text('Archivio autori', W-M, 14, {align:'right'});
+    doc.setDrawColor(brown[0],brown[1],brown[2]); doc.setLineWidth(0.4); doc.line(M,17.5,W-M,17.5);
+  };
+  const fit=(s,maxW)=>{ s=pdfSafe(String(s)); if(doc.getTextWidth(s)<=maxW) return s; while(s.length>1 && doc.getTextWidth(s+'…')>maxW) s=s.slice(0,-1); return s+'…'; };
+  header();
+  doc.setFont('times','italic'); doc.setFontSize(9.5); doc.setTextColor(muted[0],muted[1],muted[2]);
+  doc.text(list.length+(list.length===1?' autore in archivio':' autori in archivio'), M, 23);
+  const imgW=26, tx=M+imgW+6, tw=CW-imgW-6;
+  let y=TOP+5;
+  for(const a of list){
+    const f=a.fields;
+    const meta=[[f['Nascita'],f['Morte']].filter(Boolean).join(' – '), f['Nazionalità']||''].filter(Boolean).join('   ·   ');
+    const n=nAutoreOpere(a.id);
+    const bio=String(f['Biografia']||'').replace(/\s+/g,' ').trim();
+    doc.setFont('times','normal'); doc.setFontSize(8.5);
+    let bioLines = bio ? doc.splitTextToSize(bio, tw) : [];
+    const maxBio=5;
+    if(bioLines.length>maxBio){ bioLines=bioLines.slice(0,maxBio); let last=bioLines[maxBio-1]; while(last && doc.getTextWidth(last+'…')>tw) last=last.slice(0,-1); bioLines[maxBio-1]=last+'…'; }
+    const textH = 4.5 + 5 + (meta?4.5:0) + 4.5 + bioLines.length*3.6 + 1;
+    const blockH = Math.max(imgW, textH);
+    if(y+blockH > BOT){ doc.addPage(); header(); y=TOP+5; }
+    const top=y;
+    const im=imgs[a.id];
+    if(im){ let dw=imgW, dh=dw*im.h/im.w; if(dh>imgW){ dh=imgW; dw=dh*im.w/im.h; } doc.addImage(im.data,'JPEG', M+(imgW-dw)/2, top+(imgW-dh)/2, dw, dh); }
+    else { doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.2); doc.rect(M, top, imgW, imgW); }
+    let ty=top+4.5;
+    doc.setFont('times','bold'); doc.setFontSize(12); doc.setTextColor(ink[0],ink[1],ink[2]); doc.text(fit(String(f['Nome']||'—'),tw), tx, ty); ty+=5;
+    if(meta){ doc.setFont('times','italic'); doc.setFontSize(9.5); doc.setTextColor(muted[0],muted[1],muted[2]); doc.text(meta, tx, ty); ty+=4.5; }
+    doc.setFont('times','normal'); doc.setFontSize(8.5); doc.setTextColor(brown[0],brown[1],brown[2]); doc.text(n+(n===1?' opera in catalogo':' opere in catalogo'), tx, ty); ty+=4.5;
+    doc.setTextColor(ink[0],ink[1],ink[2]); bioLines.forEach(ln=>{ doc.text(ln, tx, ty); ty+=3.6; });
+    y = top + blockH + 5;
+    doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.2); doc.line(M, y-2.5, W-M, y-2.5);
+  }
+  const total=doc.getNumberOfPages();
+  for(let i=1;i<=total;i++){
+    doc.setPage(i);
+    doc.setDrawColor(line[0],line[1],line[2]); doc.setLineWidth(0.3); doc.line(M,286,W-M,286);
+    doc.setFont('times','italic'); doc.setFontSize(7.4); doc.setTextColor(muted[0],muted[1],muted[2]);
+    doc.text(`Raccolta ${COLLEZIONE} di ${PROPRIETARIO} — ${LUOGO} · stampa del ${oggi}`, M, 291);
+    doc.setFont('times','normal'); doc.text('Pagina '+i+' di '+total, W-M, 291, {align:'right'});
+  }
+  const url=URL.createObjectURL(doc.output('blob'));
+  modal(`
+    <h2 style="margin-bottom:10px">Archivio autori — ${list.length} ${list.length===1?'autore':'autori'}</h2>
+    <iframe src="${url}" style="width:100%; height:68vh; border:1px solid var(--line); border-radius:8px; background:#fff"></iframe>
+    <div class="modal-actions">
+      <button class="btn secondary" onclick="closeModal()">Chiudi</button>
+      <a class="btn" href="${url}" download="Archivio autori.pdf">⬇ Scarica PDF</a>
+    </div>`, true);
+  toast('📄 Archivio autori generato');
+}
+
+
 /* ---- Stampa catalogo "elegante": una pagina per pezzo, A4 orizzontale, stile brochure ----
    Produce un documento HTML autonomo (font Playfair Display + Josefin Sans da Google Fonts,
    foto prese dal database) mostrato in anteprima; la stampa e il PDF passano dal dialogo di
@@ -3324,12 +3426,14 @@ const ELEG_ICO = {
   cal:'<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>'
 };
 let _elegHtml = '';
-async function stampaCatalogoElegante(catKey, fromN, toN, includiStima, intro){
-  const sezioni=_sezioniStampa(catKey, fromN, toN);
+async function stampaCatalogoElegante(catKey, fromN, toN, includiStima, intro, opts={}){
+  const modoAutore = !!opts.autore;
+  const sezioni = opts.sezioni || _sezioniStampa(catKey, fromN, toN);
   const totItems=sezioni.reduce((s,z)=>s+z.items.length,0);
   if(!totItems){ toast('Nessun oggetto da stampare'); return; }
   const fotoDi={}, urls=[];
   for(const {cat,items} of sezioni) for(const o of items){ const u=_fotoElegante(cat,o.fields); fotoDi[o.id]=u; urls.push(...u); }
+  if(opts.ritratto && opts.ritratto.url) urls.push(opts.ritratto.url);
   toast('Preparo il catalogo… (' + totItems + ' esemplari)');
   const dims=await _precaricaFoto(urls, (n,tot)=>{ if(n%8===0 || n===tot) toast(`Carico le foto… ${n}/${tot}`); });
   const pic=u=>{ const d=dims[u]; return (d && d.w && d.h) ? {url:u, ar:d.w/d.h} : null; };
@@ -3339,30 +3443,42 @@ async function stampaCatalogoElegante(catKey, fromN, toN, includiStima, intro){
   const onde=pos=>`<svg class="onde ${pos}" viewBox="0 0 300 300" aria-hidden="true">${Array.from({length:16},(_,i)=>`<circle cx="0" cy="0" r="${60+i*13}"/>`).join('')}</svg>`;
   const oggi=new Date().toLocaleDateString('it-IT',{day:'2-digit',month:'long',year:'numeric'});
   const meseAnno=new Date().toLocaleDateString('it-IT',{month:'long',year:'numeric'});
-  const titoloCat = catKey ? sezioni[0].cat.label : 'La collezione completa';
+  const titoloCat = opts.titolo || (catKey ? sezioni[0].cat.label : 'La collezione completa');
   const plur=(n,s,p)=> n+' '+(n===1?s:p);
   const H=[]; let pn=0;
   const tutteFoto=[]; for(const {items} of sezioni) for(const o of items) for(const u of fotoDi[o.id]){ const p=pic(u); if(p) tutteFoto.push(p); }
+  const ritrPic = (opts.ritratto && opts.ritratto.url) ? pic(opts.ritratto.url) : null;
 
   // copertina e chiusura: foto a tutta pagina (come nel modello), scelte fra quelle
   // di proporzioni più vicine al foglio, così il ritaglio è minimo
   const A4=297/210, vicine=[...tutteFoto].sort((a,b)=>Math.abs(Math.log(a.ar/A4))-Math.abs(Math.log(b.ar/A4)));
   const cop=vicine[0]||null, ult=(cop && vicine.find(p=>p.url!==cop.url))||cop;   // chiusura: una foto diversa, se c'è
+  const covKicker = modoAutore ? 'Catalogo d’autore' : 'Catalogo Dajlani Arezzo';
+  const covTitle = modoAutore ? titoloCat : 'Catalogo';
+  const covBig = covTitle.length>40 ? ' style="font-size:34pt"' : covTitle.length>28 ? ' style="font-size:44pt"' : covTitle.length>20 ? ' style="font-size:52pt"' : '';
+  const covSub = modoAutore
+    ? `${esc(plur(totItems,'opera in catalogo','opere in catalogo'))}<br>${esc(COLLEZIONE)}, ${esc(LUOGO)} · ${esc(meseAnno)}`
+    : `${esc(titoloCat)}<br>${esc(COLLEZIONE)}, ${esc(LUOGO)} · ${esc(meseAnno)}`;
   pn++;
   H.push(`<section class="pg cover">${cop?`<img class="bgph" src="${esc(cop.url)}" alt="">`:''}<div class="velo"></div>${hd(COLLEZIONE,'Pagina '+pn)}${onde('bl')}
-    <div class="cv-tx"><div class="kicker">Catalogo Dajlani Arezzo</div><h1 class="big">Catalogo</h1>
-    <div class="cv-sub">${esc(titoloCat)}<br>${esc(COLLEZIONE)}, ${esc(LUOGO)} · ${esc(meseAnno)}</div></div></section>`);
+    <div class="cv-tx"><div class="kicker">${esc(covKicker)}</div><h1 class="big"${covBig}>${esc(covTitle)}</h1>
+    <div class="cv-sub">${covSub}</div></div></section>`);
 
   // presentazione (facoltativa)
   if(String(intro||'').trim()){
     pn++; let bb='';
     // nastro di foto (le più orizzontali per prime), alte 76 mm, finché stanno nella larghezza
     const strip=[]; let larg=0;
-    for(const p of [...tutteFoto].sort((a,b)=>b.ar-a.ar)){ const [w,h]=fitBox(p,269,76); if(larg+w+(strip.length?5:0)>269) continue; strip.push(box(p,w,h)); larg+=w+(strip.length>1?5:0); if(strip.length>=4) break; }
+    const ordinate=[...tutteFoto].sort((a,b)=>b.ar-a.ar);
+    const srcStrip = (modoAutore && ritrPic) ? [ritrPic, ...ordinate] : ordinate;
+    for(const p of srcStrip){ const [w,h]=fitBox(p,269,76); if(larg+w+(strip.length?5:0)>269) continue; strip.push(box(p,w,h)); larg+=w+(strip.length>1?5:0); if(strip.length>=4) break; }
     if(strip.length) bb=`<div class="strip">${strip.join('')}</div>`;
-    const chips=[plur(totItems,'esemplare','esemplari'), plur(sezioni.length,'sezione','sezioni'), COLLEZIONE+' · '+LUOGO, 'Stampa del '+oggi];
+    const introHead = modoAutore ? 'L’autore' : 'La collezione';
+    const chips = modoAutore
+      ? [plur(totItems,'opera','opere'), plur(sezioni.length,'sezione','sezioni'), [opts.autore.fields['Nascita'],opts.autore.fields['Morte']].filter(Boolean).join(' – '), (opts.autore.fields['Nazionalità']||'')].filter(Boolean)
+      : [plur(totItems,'esemplare','esemplari'), plur(sezioni.length,'sezione','sezioni'), COLLEZIONE+' · '+LUOGO, 'Stampa del '+oggi];
     H.push(`<section class="pg intro">${hd(COLLEZIONE,'Pagina '+pn)}${onde('tr')}
-      <div class="in-body"><h1 class="ttl md">La collezione</h1>${bb}<p class="in-tx">${esc(String(intro).trim())}</p>
+      <div class="in-body"><h1 class="ttl md">${esc(introHead)}</h1>${bb}<p class="in-tx">${esc(String(intro).trim())}</p>
       <div class="chips">${chips.map(c=>`<span class="chip"><i></i>${esc(c)}</span>`).join('')}</div></div></section>`);
   }
 
@@ -3464,7 +3580,7 @@ fit(); adatta(); if(document.fonts&&document.fonts.ready) document.fonts.ready.t
 addEventListener('resize',fit); addEventListener('beforeprint',function(){ wrap.style.zoom=1; adatta(); }); addEventListener('afterprint',fit); })();<\/script></body></html>`;
   _elegHtml=html;
   modal(`
-    <h2 style="margin-bottom:6px">Anteprima catalogo — ${esc(titoloCat)} · ${totItems} esemplari · ${pn} pagine</h2>
+    <h2 style="margin-bottom:6px">Anteprima catalogo — ${esc(titoloCat)} · ${totItems} ${modoAutore?'opere':'esemplari'} · ${pn} pagine</h2>
     <p class="note" style="margin-bottom:8px">A4 orizzontale, una pagina per pezzo. Premi <b>Stampa / Salva PDF</b>: nel dialogo del browser scegli la stampante oppure «Salva come PDF» (orientamento <b>orizzontale</b>, margini <b>zero</b>, «grafica di sfondo» attiva). Le foto sono collegate al database: stampa entro un'ora dall'apertura.</p>
     <iframe id="sce-frame" style="width:100%; height:66vh; border:1px solid var(--line); border-radius:8px; background:#cfc7c4"></iframe>
     <div class="modal-actions">
